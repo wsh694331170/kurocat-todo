@@ -12,17 +12,27 @@ final class ReminderPresenter {
 
     init(settings: BubbleSettings) { self.settings = settings }
 
+    var isShowingReminder: Bool {
+        !showingPreview && panel?.isVisible == true && ProcessInfo.processInfo.systemUptime < expiresAt
+    }
+
     @discardableResult func show(_ title: String, preview: Bool = false) -> Bool {
-        if preview, panel?.isVisible == true, !showingPreview { return false }
-        guard !NSScreen.screens.isEmpty else { return false }
-        let detail = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        show(titles: [title], preview: preview)
+    }
+
+    @discardableResult func show(titles: [String], preview: Bool = false) -> Bool {
+        if preview, isShowingReminder { return false }
+        guard !titles.isEmpty, !NSScreen.screens.isEmpty else { return false }
+        let detail = ReminderBatch.text(for: titles)
         let size = settings.fontSize
         let fill = settings.color(settings.backgroundHex)
         let ink = settings.color(settings.textHex)
         let position = settings.position
-        let measured = (detail as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: .semibold)])
-        let width = min(440, max(140, measured.width + size + 52))
-        let height = ceil(size * 2.8 + 32)
+        let lines = detail.components(separatedBy: "\n")
+        let font = NSFont.systemFont(ofSize: size, weight: .semibold)
+        let measured = lines.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        let width = min(440, max(140, measured + size + 52))
+        let height = ceil(size * 4 + 30)
         let panel = self.panel ?? NSPanel(contentRect: CGRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -36,7 +46,7 @@ final class ReminderPresenter {
         self.panel = panel
         showingPreview = preview
         layout = nil
-        expiresAt = ProcessInfo.processInfo.systemUptime + (preview ? 4 : settings.duration)
+        expiresAt = ProcessInfo.processInfo.systemUptime + settings.duration
         let refresh: () -> Void = { [weak self] in
             self?.reposition(width: width, height: height, preferred: position) { placement in
                 SpeechBubble(text: detail, fill: fill, ink: ink, size: size,
@@ -134,7 +144,8 @@ final class ReminderScheduler {
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var shownWithoutSave: [UUID: Date] = [:]
-    private var nextPresentation = Date.distantPast
+    private var activeIDs: [UUID] = []
+    private var nextSaveAttempt = Date.distantPast
 
     init(store: TodoStore, presenter: ReminderPresenter) {
         self.store = store
@@ -155,16 +166,20 @@ final class ReminderScheduler {
 
     private func check() {
         let now = Date()
-        guard now >= nextPresentation else { return }
         let due = store.due(at: now)
-        let alreadyShown = due.filter { shownWithoutSave[$0.id] == $0.dueAt }
-        var ids = Set(alreadyShown.map(\.id))
-        if let item = due.first(where: { !ids.contains($0.id) }), presenter.show(item.title) {
-            ids.insert(item.id)
-            shownWithoutSave[item.id] = item.dueAt
+        let pending = due.filter { shownWithoutSave[$0.id] != $0.dueAt }
+        if !presenter.isShowingReminder { activeIDs.removeAll() }
+        if !pending.isEmpty {
+            let batch = ReminderBatch.merge(pending: pending, activeIDs: activeIDs, items: store.items)
+            if presenter.show(titles: batch.map(\.title)) {
+                activeIDs = batch.map(\.id)
+                for item in pending { shownWithoutSave[item.id] = item.dueAt }
+                nextSaveAttempt = now
+            }
         }
-        guard !ids.isEmpty else { return }
-        nextPresentation = now.addingTimeInterval(10)
-        if store.markNotified(ids) { shownWithoutSave.removeAll() }
+        let ids = Set(due.filter { shownWithoutSave[$0.id] == $0.dueAt }.map(\.id))
+        guard !ids.isEmpty, now >= nextSaveAttempt else { return }
+        nextSaveAttempt = now.addingTimeInterval(10)
+        if store.markNotified(ids) { for id in ids { shownWithoutSave.removeValue(forKey: id) } }
     }
 }
